@@ -1,4 +1,4 @@
-"""Actor-only ZO training with pairwise standby-queue renewal sampling.
+"""Actor-only ZO training with group-coupled standby-queue renewal sampling.
 
 Actions are reselected at every shared event boundary. Standby reordering and
 these extra decision epochs intentionally change the training service discipline.
@@ -291,6 +291,37 @@ def evaluate_trajectory(job, *, return_state=True, sample_count=None, sample_see
     return (*result, samples, integral, elapsed, step) if sample_count is not None else (*result, integral, elapsed, step)
 
 
+class CompensatedSum:
+    """Neumaier summation retains small increments alongside large totals."""
+
+    def __init__(self):
+        self.total = self.correction = 0.0
+
+    def add(self, value):
+        value = float(value)
+        updated = self.total + value
+        if abs(self.total) >= abs(value):
+            self.correction += (self.total - updated) + value
+        else:
+            self.correction += (value - updated) + self.total
+        self.total = updated
+        result = self.total + self.correction
+        if not math.isfinite(result):
+            raise RuntimeError('Nonfinite accumulated time or cost')
+        return result
+
+
+def subtract_residual(remaining, consumed):
+    """Clamp only roundoff-sized negatives; never hide an overshot event."""
+    if remaining == math.inf:
+        return remaining
+    residual = float(remaining) - float(consumed)
+    tolerance = 16 * np.finfo(np.float64).eps * max(abs(remaining), abs(consumed))
+    if not math.isfinite(residual) or residual < -tolerance:
+        raise RuntimeError(f'Invalid residual: remaining={remaining}, consumed={consumed}')
+    return max(0.0, residual)
+
+
 class StrongRenewalTrajectory:
     """Single-server-per-queue state with deferred ordinary-head load draws."""
 
@@ -303,6 +334,7 @@ class StrongRenewalTrajectory:
         self.ordinary = [deque() for _ in range(self.q)]
         self.standby = [deque() for _ in range(self.q)]
         self.time = self.cost = 0.0
+        self.cost_sum = CompensatedSum()
         self.steps = self.shared_steps = 0
         self.has_been_nonempty = self.done = self.completed = False
         self.max_steps = renewal_step_cap(config)
@@ -365,22 +397,20 @@ class StrongRenewalTrajectory:
         event = int(clocks.argmin())
         return float(clocks[event]), event, rates
 
-    def advance(self, dt, event, rates, fires):
-        """Advance residual clocks in both paths; execute only a due event."""
-        self.cost += dt * float(np.dot(self.queues(), self.h))
-        self.time += dt
+    def advance(self, dt, event, rates, fires, shared_time):
+        """Advance service work; arrival clocks and elapsed time belong to the group."""
+        self.cost = self.cost_sum.add(dt * float(np.dot(self.queues().astype(np.float64), self.h)))
+        self.time = shared_time
         self.shared_steps += 1
-        self.arrivals = np.maximum(self.arrivals - dt, 0.0)
         for q, rate in enumerate(rates):
             queue = self.head_queue(q)
             if queue and rate > 0:
-                queue[0] = max(0.0, queue[0] - dt * rate)
+                queue[0] = subtract_residual(queue[0], dt * rate)
         if not fires:
             return
         self.steps += 1
         if event < self.q:
             self.ordinary[event].append(None)
-            self.arrivals[event] = self.draw_arrival(event)
         else:
             q = event - self.q
             self.head_queue(q).popleft()
@@ -403,9 +433,10 @@ def couple_head_loads(paths, service_rngs):
         needs = [path.needs_load(q) for path in active]
         if not any(needs):
             continue
-        if len(active) == 2 and needs[0] != needs[1]:
-            other = active[1 if needs[0] else 0]
-            if len(other.ordinary[q]) > 1:
+        # Decide from the pre-displacement heads, then move each eligible head
+        # once. The operation is symmetric across original and perturbed paths.
+        for other, needs_load in zip(active, needs):
+            if not needs_load and len(other.ordinary[q]) > 1:
                 other.standby[q].append(other.ordinary[q].popleft())
                 moved += 1
         sampler_path = active[needs.index(True)]
@@ -416,11 +447,12 @@ def couple_head_loads(paths, service_rngs):
     return moved
 
 
-def evaluate_pair(job):
-    """Simulate one original/candidate pair, each stopping on its own renewal."""
-    env_config, config, baseline, candidate, seed, sample_count, sample_seed = job
+def evaluate_group(job):
+    """Simulate one path per policy on a single shared relative-event clock."""
+    env_config, config, policies, seed, sample_count, sample_seed = job
     torch.set_num_threads(1)
-    policies = (baseline, candidate)
+    if not policies:
+        raise ValueError('A coupled group must contain at least one policy')
     paths = [StrongRenewalTrajectory(env_config, config, seed) for _ in policies]
     service_rngs = [np.random.RandomState(
         np.random.SeedSequence([seed, 1, q]).generate_state(1)[0])
@@ -428,8 +460,17 @@ def evaluate_pair(job):
     # Identical generators preserve the existing inverse-CDF action coupling.
     generators = [torch.Generator().manual_seed(seed) for _ in policies]
     sample_rng = np.random.default_rng(sample_seed)
-    samples = np.empty((sample_count, baseline.q), dtype=np.float32)
+    samples = np.empty((sample_count, policies[0].q), dtype=np.float32)
     seen = shared_steps = standby_moves = 0
+    clock = CompensatedSum()
+    # One external clock vector and one queue-indexed arrival stream per group.
+    # Sharing the vector prevents independent subtraction/reset rounding from
+    # desynchronizing mathematically identical external arrival events.
+    arrivals = paths[0].arrivals.copy()
+    for path in paths:
+        if not np.array_equal(path.arrivals, arrivals):
+            raise RuntimeError('Initial coupled arrival clocks differ')
+        path.arrivals = arrivals
     for policy in policies:
         policy.eval()
     with torch.no_grad():
@@ -444,15 +485,35 @@ def evaluate_pair(job):
                     events.append(path.next_event(coupled_action(policy, queues, generator)))
             dt = min(event[0] for event in events)
             if not math.isfinite(dt) or dt < 0:
-                raise RuntimeError(f'Invalid pair event duration: {dt}, seed={seed}')
+                raise RuntimeError(f'Invalid group event duration: {dt}, seed={seed}')
             # Preserve uniform sampling over baseline's actual pre-event states.
             if sample_count and not paths[0].done and events[0][0] == dt:
                 seen += 1
                 replace = sample_rng.integers(seen, size=sample_count) == 0
                 samples[replace] = paths[0].queues()
+            shared_time = clock.add(dt)
+            active = [path for path in paths if not path.done]
+            # Exact comparison of relative durations: never merge distinct nearby
+            # events with isclose(), nor subtract large absolute timestamps.
+            due_arrivals = {event for duration, event, _ in events
+                            if duration == dt and event < paths[0].q}
+            for q in range(len(arrivals)):
+                arrivals[q] = subtract_residual(arrivals[q], dt)
             for path, (duration, event, rates) in zip(paths, events):
                 if not path.done:
-                    path.advance(dt, event, rates, duration == dt)
+                    path.advance(dt, event, rates, duration == dt, shared_time)
+            # All active paths share external arrivals. Always use the same RNG
+            # owner, even after its own renewal finishes, with the group time.
+            arrival_owner = paths[0]
+            saved_time = arrival_owner.time
+            arrival_owner.time = shared_time
+            try:
+                for q in due_arrivals:
+                    arrivals[q] = arrival_owner.draw_arrival(q)
+            finally:
+                arrival_owner.time = saved_time
+            if any(path.time != shared_time for path in active):
+                raise RuntimeError('Coupled trajectory clocks diverged')
             shared_steps += 1
     trajectories = []
     for path in paths:
@@ -600,14 +661,13 @@ class ZerothOrderTrainer:
         self.partitions = parameter_partitions(self.policy, t['mode'], t['partition_count'])
         self.generator = torch.Generator().manual_seed(t['perturbation_seed'])
         self.reset_evaluation_cycles(0)
-        candidates = 1 if t['mode'] == 'split_vanilla' else len(self.partitions)
         self.workers = min(48, t['max_cpus'], os.cpu_count() or 1,
-                           len(self.seeds) * max(candidates, 1))
+                           len(self.seeds))
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=False)
 
     def reset_evaluation_cycles(self, iteration):
-        """Independent cycle seeds, reused by the separate candidate pairs."""
+        """Independent cycle seeds, each shared by the full policy group."""
         self.seeds, self.states = [], []
         for cycle in range(self.renewal_cycles):
             # Preserve the original one-cycle seed sequence for cycle zero.
@@ -666,8 +726,7 @@ class ZerothOrderTrainer:
             perturbation_scales.append(previous_scale)
         active_partitions = [i for i, scale in enumerate(perturbation_scales) if scale != 0]
         split_vanilla = self.training['mode'] == 'split_vanilla'
-        candidate_count = int(bool(active_partitions)) if split_vanilla else len(active_partitions)
-        workers = min(self.workers, len(self.seeds) * max(candidate_count, 1))
+        workers = min(self.workers, len(self.seeds))
         pool = ProcessPoolExecutor(workers, mp_context=mp.get_context('spawn')) if workers > 1 else None
         cumulative_sampled_steps = 0
         try:
@@ -710,30 +769,19 @@ class ZerothOrderTrainer:
                         [self.training['perturbation_seed'], iteration, 917]))
                     counts = rng.multinomial(self.diagnostic_samples, np.full(n, 1 / n))
                     sample_seeds = rng.integers(2**32, size=n, dtype=np.uint32)
-                # A separate original trajectory belongs to every candidate.
-                # With no active perturbations, retain one self-pair for diagnostics.
-                candidates = policies[1:] or [policies[0]]
-                jobs = [(self.env_config, self.config, policies[0], policy, seed,
-                         int(counts[c]) if i == 0 else 0, int(sample_seeds[c]))
-                        for i, policy in enumerate(candidates)
+                # One group per coupling seed; exactly one trajectory per policy.
+                jobs = [(self.env_config, self.config, policies, seed,
+                         int(counts[c]), int(sample_seeds[c]))
                         for c, seed in enumerate(self.seeds)]
-                results = list(pool.map(evaluate_pair, jobs)) if pool else list(map(evaluate_pair, jobs))
-                totals = [
-                    [(sum(r['trajectories'][side]['cost'] for r in results[i:i+n]),
-                      sum(r['trajectories'][side]['elapsed'] for r in results[i:i+n]))
-                     for side in range(2)]
-                    for i in range(0, len(results), n)]
-                baseline_scores = [pair[0][0] / pair[0][1] for pair in totals]
-                candidate_scores = [pair[1][0] / pair[1][1] for pair in totals][:len(policies)-1]
-                # Keep the legacy summary shape; pair_baseline_* records every baseline.
-                summary_totals = [totals[0][0]] + [pair[1] for pair in totals][:len(policies)-1]
-                policy_total_costs = [cost for cost, elapsed in summary_totals]
-                policy_total_times = [elapsed for cost, elapsed in summary_totals]
-                scores = [baseline_scores[0]] + candidate_scores
-                if not all(math.isfinite(score) for score in baseline_scores + candidate_scores):
+                results = list(pool.map(evaluate_group, jobs)) if pool else list(map(evaluate_group, jobs))
+                policy_total_costs = [math.fsum(r['trajectories'][i]['cost'] for r in results)
+                                      for i in range(len(policies))]
+                policy_total_times = [math.fsum(r['trajectories'][i]['elapsed'] for r in results)
+                                      for i in range(len(policies))]
+                scores = [cost / elapsed for cost, elapsed in zip(policy_total_costs, policy_total_times)]
+                if not all(math.isfinite(score) for score in scores):
                     raise RuntimeError('Nonfinite evaluation score')
-                accepted = [candidate < baseline for candidate, baseline in
-                            zip(candidate_scores, baseline_scores)]
+                accepted = [score < scores[0] for score in scores[1:]]
                 updated = base.clone()
                 partition_acceptance = accepted * len(active_partitions) if split_vanilla else accepted
                 for index, direction, accept in zip(active_partitions, directions, partition_acceptance):
@@ -759,16 +807,13 @@ class ZerothOrderTrainer:
                               para_maxima=para_maxima, perturbation_distances=distances,
                               active_partitions=active_partitions, scores=scores, accepted=accepted)
                 record.update(
-                    pair_baseline_scores=baseline_scores,
-                    pair_baseline_total_holding_costs=[pair[0][0] for pair in totals],
-                    pair_baseline_total_elapsed_times=[pair[0][1] for pair in totals],
-                    pair_shared_steps=[r['shared_steps'] for r in results],
+                    group_shared_steps=[r['shared_steps'] for r in results],
                     standby_moves=[r['standby_moves'] for r in results],
                     trajectory_shared_steps=[t['shared_steps'] for r in results for t in r['trajectories']],
                     trajectory_completed=[t['completed'] for r in results for t in r['trajectories']],
-                    trajectory_order='candidate-major, cycle-major, original then perturbed')
+                    trajectory_order='cycle-major, original then perturbed policies')
                 if self.diagnostics_enabled:
-                    queues = torch.from_numpy(np.concatenate([r['samples'] for r in results[:n]]))
+                    queues = torch.from_numpy(np.concatenate([r['samples'] for r in results]))
                     comparisons = [active_partitions] if split_vanilla and active_partitions else active_partitions
                     record['policy_diagnostics'] = policy_diagnostics(policies, queues, comparisons)
                 with (self.output_dir / 'history.jsonl').open('a') as stream:
