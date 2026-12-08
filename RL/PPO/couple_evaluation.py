@@ -3,7 +3,10 @@ r"""Compare baseline and coupled ZO policy evaluation from empty queues.
 Lengths count simulator events, not elapsed time. Each trajectory is continuous
 across units. Both methods sum info['cost'] (already integrated over each event
 interval) and divide by elapsed simulation time. Coupling includes the trainer's
-clock corrections and precision settings, not just its random streams.
+clock corrections, not just its random streams. Both methods use float64 event
+times and service rates to avoid rounding an event past another pending clock.
+The baseline retains ZO_eval's random draws and routing behavior, but is not
+bit-for-bit identical to its float32 clock arithmetic.
 
 Example (from the repository root)::
 
@@ -38,7 +41,7 @@ import numpy as np
 import torch
 import cloudpickle
 
-from RL.PPO.ZO_trainer import ZOPolicy, install_streams, make_environment, paired_step
+from RL.PPO.ZO_trainer import EventRecorder, ZOPolicy, install_streams, make_environment, paired_step
 from RL.utils.rl_env import load_rl_p_env
 from main.env import Obs
 
@@ -79,6 +82,16 @@ def evaluate_trajectory(policy, config, env_config, method, seed,
     if method == 'baseline':
         env = load_rl_p_env(copy.deepcopy(env_config), config['env']['env_temp'],
                             1, seed, 'WC', torch.device('cpu'))
+        # Casting a minimum clock to float32 can round it UP past another
+        # pending event, leaving a negative residual and hence negative cost.
+        # Double rates also keep dt * allocated_work from rounding to float32.
+        # These are the trainer's precision safeguards, without its coupling
+        # streams or routed-arrival clock correction.
+        env.event_time_dtype = torch.float64
+        env.mu = env.mu.double()
+        # Exact argmin keeps the event indicator float32 for queue updates;
+        # the differentiable surrogate otherwise inherits the clock dtype.
+        env.st_argmin = EventRecorder(env.st_argmin)
     elif method == 'coupling':
         env = make_environment(env_config, config, seed)
     else:
@@ -87,9 +100,9 @@ def evaluate_trajectory(policy, config, env_config, method, seed,
     # Reset before installing streams, matching training's initial-state setup.
     # Identical seeds share initial arrival draws across policies and methods.
     env.reset(seed=seed)
+    env.env_state = env.env_state._replace(time=env.env_state.time.double())
+    env.obs = Obs(env.env_state.queues, env.env_state.time)
     if method == 'coupling':
-        env.env_state = env.env_state._replace(time=env.env_state.time.double())
-        env.obs = Obs(env.env_state.queues, env.env_state.time)
         install_streams(env, seed)
     action_generator = torch.Generator().manual_seed(seed)
     cumulative_cost = cumulative_time = 0.0
