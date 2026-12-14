@@ -1,333 +1,292 @@
-"""Queue-only, time-weighted performance-difference comparison of ZO actors.
-
-Example (from the repository root):
-    python RL/PPO/pdl.py --policy_dir reentrant_7_split --indices 0 10 \
-        --stationary_length 100000 --transient 10000 --sample_number 1000 \
-        --random_seed 142 --max_coupled_steps 100000
-
-Lengths count events, including transient events. Cached observations contain
-only queue vectors and their occupation-time weights, never residual clocks or
-service requirements. Each replicate draws fresh workloads and clocks, shared
-by its two trajectories. Queue-only meeting (even before divergence) terminates
-the replicate. In particular, this is the requested queue-only estimator, not
-a guarantee of full-state coupling for non-memoryless service distributions.
-"""
-
+"""Time-weighted, queue-coupled comparison of two trusted ZO checkpoints."""
 import argparse
 import copy
 import hashlib
 import json
 import math
-from pathlib import Path
+import multiprocessing as mp
+import os
 import sys
-
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+from collections import defaultdict
+from pathlib import Path
 
 import numpy as np
 import torch
-from torch.nn import functional as F
 
-from RL.PPO.ZO_trainer import ZOPolicy, install_streams, make_environment, paired_step
-from main.env import Obs, allocator
-
-
-# Absolute simulation-time tolerance, independent of accumulated wall-clock time.
-# Residual subtraction can leave a completed clock a few ulps below zero.
-EVENT_TIME_TOLERANCE = 1e-12
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from RL.utils.rl_env import load_rl_p_env
 
 
-def nonnegative_event_times(times, label):
-    """Repair numerical negatives only; meaningful negative clocks still fail."""
-    if (times < -EVENT_TIME_TOLERANCE).any():
-        raise RuntimeError('Invalid {} event duration: {}'.format(label, float(times.min())))
-    return times.clamp_min(0)
+def save(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, allow_nan=False, separators=(",", ":")))
+    tmp.replace(path)
 
 
-def atomic_json(path, report):
-    temporary = path.with_suffix(path.suffix + '.tmp')
-    temporary.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n', encoding='utf-8')
-    temporary.replace(path)
+class Actor:
+    """Evaluate checkpoint tensors directly, without constructing a trainer."""
+
+    def __init__(self, path):
+        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+        self.config = checkpoint["env_config"]
+        self.weights = checkpoint["policy_state_dict"]
+        self.mask = self.weights["network"] > 0
+        self.layers = [key[:-7] for key in self.weights
+                       if key.startswith("policy_net.") and key.endswith(".weight")]
+        self.layers.sort(key=lambda name: int(name.split(".")[-1]))
+
+    def sample(self, queues, uniforms):
+        w = self.weights
+        q = torch.tensor(queues, dtype=torch.float32)
+        x = (q - w["mean_queue_length"]) / (w["std_queue_length"] + 1e-8)
+        for layer in self.layers:
+            x = torch.tanh(torch.nn.functional.linear(
+                x, w[layer + ".weight"], w[layer + ".bias"]))
+        scores = torch.nn.functional.linear(x, w["action_net.weight"],
+                                            w["action_net.bias"]).reshape(self.mask.shape)
+        busy = self.mask & (q > 0)
+        valid = torch.where(busy.any(1, keepdim=True), busy, self.mask)
+        probs = scores.masked_fill(~valid, -torch.inf).softmax(1).double().numpy()
+        probs /= probs.sum(1, keepdims=True)
+        cdf = probs.cumsum(1)
+        if not np.isfinite(cdf).all():
+            raise ValueError("Invalid action probabilities")
+        actions = (cdf <= (uniforms * cdf[:, -1])[:, None]).sum(1)
+        return actions.tolist(), probs
 
 
-def fingerprint(path):
-    digest = hashlib.sha256()
-    with path.open('rb') as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b''):
-            digest.update(chunk)
-    return digest.hexdigest()
+class Model:
+    def __init__(self, config):
+        if config["lam_type"] not in ("constant", "hyper"):
+            raise ValueError("Stationary sampling requires time-independent arrivals")
+        self.env = load_rl_p_env(copy.deepcopy(config), 1., 1, 0, "WC", "cpu")
+        env = self.env
+        pool = config.get("num_pool", 1)
+        self.network = env.network[0].repeat_interleave(pool, 0)
+        self.mu = env.mu[0].repeat_interleave(pool, 0).tolist()
+        self.h = env.h.tolist()
+        self.delta = env.queue_event_options.int().tolist()
+        self.initial = config.get("init_queues") or [0] * env.q
+        self.zero_time = torch.zeros(1, 1)
+
+    def reset(self, queues, seed):
+        self.env.seed = seed
+        self.env.reset(init_queues=torch.tensor([queues]))
+        _, _, jobs, arrivals = self.env.env_state
+        loads = [[float(job[0, i]) for job in line] for i, line in enumerate(jobs)]
+        return arrivals[0].tolist(), loads
 
 
-def load_policy(path):
-    checkpoint = torch.load(path, map_location='cpu', weights_only=False)
-    config, env_config = checkpoint['config'], checkpoint['env_config']
-    state = checkpoint['policy_state_dict']
-    servers = state['network'].shape[0] // env_config['num_pool']
-    policy = ZOPolicy(state['network'], config['model']['scale'], original_servers=servers)
-    policy.load_state_dict(state, strict=True)
-    policy.eval()
-    return policy, config, env_config
+class PathState:
+    def __init__(self, model, initial, seed):
+        self.model = model
+        self.arrivals, self.loads = copy.deepcopy(initial)
+        self.cost = 0.
+        # Both paths construct identical independent streams. Only an actual
+        # draw for this queue and kind advances its ordinal.
+        self.streams = [np.random.default_rng(s) for s in
+                        np.random.SeedSequence(seed).spawn(2 * len(self.loads))]
 
+    def queues(self):
+        return tuple(map(len, self.loads))
 
-def canonical(value):
-    if isinstance(value, (torch.Tensor, np.ndarray)):
-        return value.tolist()
-    if isinstance(value, dict):
-        return {key: canonical(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [canonical(item) for item in value]
-    return value
+    def draw(self, i, service):
+        env = self.model.env
+        env.state = self.streams[2 * i + int(service)]
+        sampler = env.draw_service if service else env.draw_inter_arrivals
+        return float(sampler(self.model.zero_time)[0, i])
 
+    def plan(self, actions):
+        # The fastest assigned server serves the oldest job in each queue.
+        rates = defaultdict(list)
+        for server, i in enumerate(actions):
+            if self.loads[i]:
+                rates[i].append(self.model.mu[server][i])
+        work = [(i, j, rate) for i, speeds in sorted(rates.items())
+                for j, rate in enumerate(sorted(speeds, reverse=True)[:len(self.loads[i])])
+                if rate > 0]
+        i = int(np.argmin(self.arrivals))
+        event = (self.arrivals[i], i, None)
+        for i, j, rate in work:
+            dt = self.loads[i][j] / rate
+            if dt < event[0]:
+                event = (dt, len(self.loads) + i, j)
+        if not math.isfinite(event[0]):
+            raise RuntimeError("No finite event")
+        return event, work
 
-def sample_action(policy, queues, uniforms):
-    cdf = policy.probabilities(queues).double().cumsum(-1)
-    cdf[..., -1] = 1.0
-    indices = (uniforms.unsqueeze(-1) >= cdf).sum(-1)
-    return F.one_hot(indices, policy.q).float()
-
-
-def reset_environment(config, env_config, queues, seed):
-    env = make_environment(env_config, config, seed)
-    env.reset(init_queues=queues, seed=seed)
-    env.env_state = env.env_state._replace(time=env.env_state.time.double())
-    env.obs = Obs(env.env_state.queues, env.env_state.time)
-    install_streams(env, seed)
-    return env
-
-
-def candidate(env, action):
-    """Plan the next event, repairing tiny negative residuals in simulator state.
-
-    Repair the underlying residual as well as the candidate time so env.step
-    sees the same zero-time event and never advances simulation time backwards.
-    Only the queue's own component of each service vector is a live workload;
-    other components can legitimately be negative in the existing simulator.
-    """
-    state = env.env_state
-    if (state.arrival_times < 0).any():
-        state = state._replace(arrival_times=nonnegative_event_times(state.arrival_times, 'arrival'))
-        env.env_state = state
-    action = torch.minimum(action * env.network, state.queues.unsqueeze(1).repeat(1, env.s, 1))
-    work, _, counts = allocator(action, env.mu, state.service_times)
-    service = []
-    for q, count in enumerate(counts):
-        if count:
-            rates = torch.stack(work[q]).clamp(min=env.eps)
-            durations = torch.stack(state.service_times[q][:count])[:, 0, q] / rates
-            if (durations < 0).any():
-                corrected = nonnegative_event_times(durations, 'service')
-                for job in torch.nonzero(durations < 0, as_tuple=False).reshape(-1).tolist():
-                    state.service_times[q][job][0, q] = 0.0
-                durations = corrected
-            service.append(durations.min())
-        else:
-            service.append(torch.tensor(env.inv_eps, dtype=torch.float64))
-    times = torch.cat((state.arrival_times, torch.stack(service).reshape(1, -1)), dim=1).double()
-    dt = float(times.min())
-    if not math.isfinite(dt) or dt < 0:
-        raise RuntimeError('Invalid candidate event duration: {}'.format(dt))
-    return dt, work, counts
-
-
-def advance(env, action, plan, dt):
-    """Execute a due event, or consume work/time without creating an event."""
-    duration, work, counts = plan
-    state = env.env_state
-    # Accumulate both sides in double precision, including the passive side.
-    cost = float((state.queues.double() * env.h.double()).sum()) * dt
-    if duration == dt:
-        info = paired_step(env, action)[-1]
-        if float(info['event_time']) != dt:
-            raise RuntimeError('Candidate and simulator event durations disagree')
-        return cost
-    for q, count in enumerate(counts):
-        if count:
-            consumed = dt * torch.stack(work[q]).reshape(-1, 1, 1)
-            state.service_times[q][:count] = list(
-                (torch.stack(state.service_times[q][:count]) - consumed).unbind(0))
-    env.env_state = state._replace(time=state.time + dt, arrival_times=state.arrival_times - dt)
-    env.obs = Obs(env.env_state.queues, env.env_state.time)
-    return cost
-
-
-def collect_dataset(policy, config, env_config, args, metadata, cache, progress):
-    if cache.is_file():
-        with np.load(cache, allow_pickle=False) as data:
-            if json.loads(str(data['metadata'])) != metadata:
-                raise ValueError('Cache metadata mismatch: {}'.format(cache))
-            queues, weights = data['queues'].copy(), data['weights'].copy()
-        progress('cache_loaded', args.stationary_length)
-        return queues, weights
-    initial = torch.tensor([env_config.get('init_queues', [0] * policy.q)]).float()
-    env = reset_environment(config, env_config, initial, args.random_seed)
-    generator = torch.Generator().manual_seed(args.random_seed)
-    # Aggregate occupation time by queue vector; no hidden simulator state is saved.
-    occupation = {}
-    for step in range(args.stationary_length):
-        queues = env.env_state.queues
-        key = tuple(int(q) for q in queues.reshape(-1).tolist())
-        uniforms = torch.rand((1, policy.s), generator=generator, dtype=torch.float64)
-        action = sample_action(policy, queues, uniforms)
-        plan = candidate(env, action)
-        dt = plan[0]
-        advance(env, action, plan, dt)
-        if not math.isfinite(dt) or dt < 0:
-            raise RuntimeError('Invalid stationary trajectory duration')
-        if step >= args.transient and dt > 0:
-            occupation[key] = occupation.get(key, 0.0) + dt
-        if (step + 1) % 1000 == 0:
-            progress('collecting', step + 1)
-    if not occupation:
-        raise RuntimeError('Post-transient trajectory has no positive occupation time')
-    queues = np.asarray(list(occupation), dtype=np.int64)
-    weights = np.asarray(list(occupation.values()), dtype=np.float64)
-    temporary = cache.with_suffix('.tmp')
-    with temporary.open('wb') as target:
-        np.savez_compressed(target, queues=queues, weights=weights, metadata=json.dumps(metadata))
-    temporary.replace(cache)
-    progress('cache_created', args.stationary_length)
-    return queues, weights
-
-
-def replicate(baseline, comparison, config, env_config, queues, seed, limit):
-    generator = torch.Generator().manual_seed(seed)
-    uniforms = torch.rand((1, baseline.s), generator=generator, dtype=torch.float64)
-    actions = [sample_action(policy, queues, uniforms) for policy in (baseline, comparison)]
-    record = dict(seed=seed, initial_queues=queues.reshape(-1).tolist(),
-                  first_actions=[a.argmax(-1).reshape(-1).tolist() for a in actions],
-                  steps=0, elapsed_time=0.0, baseline_cost=0.0, comparison_cost=0.0,
-                  cost_difference=0.0, status='same_action')
-    if torch.equal(*actions):
-        return record
-    left = reset_environment(config, env_config, queues, seed)
-    right = reset_environment(config, env_config, queues, seed)
-    right.env_state = copy.deepcopy(left.env_state)
-    right.obs = Obs(right.env_state.queues, right.env_state.time)
-    difference = 0.0
-    while limit is None or record['steps'] < limit:
-        plans = [candidate(env, action) for env, action in zip((left, right), actions)]
-        dt = min(plan[0] for plan in plans)
-        costs = [advance(env, action, plan, dt)
-                 for env, action, plan in zip((left, right), actions, plans)]
-        difference += costs[1] - costs[0]
-        record['steps'] += 1
-        record['elapsed_time'] += dt
-        record['baseline_cost'] += costs[0]
-        record['comparison_cost'] += costs[1]
-        if not all(math.isfinite(v) for v in (*costs, difference, record['elapsed_time'])):
-            raise RuntimeError('Nonfinite paired trajectory cost/time')
-        if torch.equal(left.env_state.queues, right.env_state.queues):
-            record.update(status='met', cost_difference=difference)
-            return record
-        uniforms = torch.rand((1, comparison.s), generator=generator, dtype=torch.float64)
-        actions = [sample_action(comparison, env.env_state.queues, uniforms) for env in (left, right)]
-    record.update(status='incomplete', cost_difference=None, partial_cost_difference=difference)
-    return record
-
-
-def positive(value):
-    value = int(value)
-    if value <= 0:
-        raise argparse.ArgumentTypeError('must be positive')
-    return value
-
-
-def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--policy_dir', type=Path, required=True)
-    parser.add_argument('--indices', type=int, nargs=2, required=True, metavar=('BASELINE', 'COMPARISON'))
-    parser.add_argument('--stationary_length', type=positive, required=True)
-    parser.add_argument('--transient', type=int, required=True)
-    parser.add_argument('--sample_number', type=positive, required=True)
-    parser.add_argument('--random_seed', type=int, default=142)
-    parser.add_argument('--max_coupled_steps', type=positive, default=None)
-    parser.add_argument('--output', type=Path)
-    args = parser.parse_args(argv)
-    if not 0 <= args.transient < args.stationary_length:
-        parser.error('Require 0 <= transient < stationary_length')
-    if not 0 <= args.random_seed < 2**32:
-        parser.error('random_seed must be uint32')
-    if any(index < 0 for index in args.indices):
-        parser.error('indices must be nonnegative')
-    if not args.policy_dir.is_dir() and not args.policy_dir.is_absolute():
-        args.policy_dir = Path(__file__).resolve().parent / args.policy_dir
-    args.policy_dir = args.policy_dir.resolve()
-    for index in args.indices:
-        if not (args.policy_dir / 'original_{:06d}.pt'.format(index)).is_file():
-            parser.error('Missing original_{:06d}.pt in {}'.format(index, args.policy_dir))
-    return args
-
-
-@torch.no_grad()
-def main(argv=None):
-    args = parse_args(argv)
-    torch.set_num_threads(1)
-    paths = [args.policy_dir / 'original_{:06d}.pt'.format(i) for i in args.indices]
-    baseline, config, env_config = load_policy(paths[0])
-    comparison, other_config, other_env = load_policy(paths[1])
-    if canonical(env_config) != canonical(other_env) or not torch.equal(baseline.network, comparison.network):
-        raise ValueError('Policies must use the same environment and server network')
-    if config['env']['env_temp'] != other_config['env']['env_temp']:
-        raise ValueError('Policies have different simulator temperatures')
-    if env_config['lam_type'] not in ('constant', 'hyper'):
-        raise ValueError('Stationary sampling requires time-independent arrival rates')
-    hashes = [fingerprint(path) for path in paths]
-    metadata = dict(version=1, baseline_sha256=hashes[0], stationary_length=args.stationary_length,
-                    transient=args.transient, seed=args.random_seed, sampling='occupation_time')
-    cache_key = hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()[:16]
-    cache = args.policy_dir / 'pdl_stationary_{}_{:06d}.npz'.format(cache_key, args.indices[0])
-    output = args.output or args.policy_dir / 'pdl_{:06d}_{:06d}_seed_{}.json'.format(*args.indices, args.random_seed)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    report = dict(parameters={key: str(value) if isinstance(value, Path) else value
-                              for key, value in vars(args).items()},
-                  checkpoints=[dict(path=str(p), sha256=h) for p, h in zip(paths, hashes)],
-                  cache=str(cache), cache_metadata=metadata, status='collecting',
-                  records=[], completed_samples=0, incomplete_samples=0, running_sum=0.0,
-                  verdict=None, initialization='fresh shared clocks and service requirements',
-                  stopping_rule='first queue equality after a shared event, including before divergence')
-    def progress(status, steps):
-        report.update(dataset_status=status, stationary_steps=steps)
-        atomic_json(output, report)
-        print('Stationary dataset: {} ({}/{})'.format(status, steps, args.stationary_length), flush=True)
-    atomic_json(output, report)
-    try:
-        queues, weights = collect_dataset(baseline, config, env_config, args, metadata, cache, progress)
-        if (queues.ndim != 2 or queues.shape[1] != baseline.q or weights.shape != (len(queues),)
-                or not np.isfinite(weights).all() or not (weights > 0).all()
-                or not np.isfinite(queues).all() or not (queues >= 0).all()):
-            raise ValueError('Invalid stationary dataset')
-        cumulative = np.cumsum(weights / weights.sum())
-        cumulative[-1] = 1.0
-        rng = np.random.default_rng(np.random.SeedSequence([args.random_seed, 1]))
-        report.update(status='sampling', dataset_states=len(queues), dataset_total_time=float(weights.sum()))
-        atomic_json(output, report)
-        for index in range(args.sample_number):
-            row = int(np.searchsorted(cumulative, rng.random(), side='right'))
-            seed = int(np.random.SeedSequence([args.random_seed, 2, index]).generate_state(1)[0])
-            record = replicate(baseline, comparison, config, env_config,
-                               torch.tensor(queues[row:row + 1]).float(), seed, args.max_coupled_steps)
-            record.update(sample_index=index, dataset_row=row)
-            report['records'].append(record)
-            if record['status'] == 'incomplete':
-                report['incomplete_samples'] += 1
+    def advance(self, dt, plan):
+        (wait, row, job), work = plan
+        rate = sum(h * len(line) for h, line in zip(self.model.h, self.loads))
+        self.cost += dt * rate
+        self.arrivals = [t - dt for t in self.arrivals]
+        for i, j, speed in work:
+            self.loads[i][j] = max(0., self.loads[i][j] - dt * speed)
+        if wait == dt:
+            delta = self.model.delta[row]
+            if job is None:
+                self.arrivals[row] = self.draw(row, False) if any(delta) else 1e8
             else:
-                report['completed_samples'] += 1
-                report['running_sum'] = math.fsum(r['cost_difference'] for r in report['records']
-                                                 if r['cost_difference'] is not None)
-            atomic_json(output, report)
-            print('Sample {}/{}: {}, sum={}'.format(index + 1, args.sample_number,
-                                                    record['status'], report['running_sum']), flush=True)
-        report['status'] = 'incomplete' if report['incomplete_samples'] else 'complete'
-        if not report['incomplete_samples']:
-            total = report['running_sum']
-            report['verdict'] = 'baseline_better' if total > 0 else 'comparison_better' if total < 0 else 'cannot_tell'
-        atomic_json(output, report)
-    except (Exception, KeyboardInterrupt) as error:
-        report.update(status='interrupted' if isinstance(error, KeyboardInterrupt) else 'error', error=str(error))
-        atomic_json(output, report)
-        raise
-    print('Saved {}: {}'.format(output, report['verdict'] or 'verdict withheld'), flush=True)
+                self.loads[row - len(self.loads)].pop(job)
+            for i, change in enumerate(delta):
+                if change == 1:
+                    self.loads[i].append(self.draw(i, True))
+        return rate
+
+    def snapshot(self):
+        return dict(queues=self.queues(), cost=self.cost,
+                    arrivals=[t if math.isfinite(t) else None for t in self.arrivals],
+                    loads=[line.copy() for line in self.loads])
 
 
-if __name__ == '__main__':
+def stationary(args, model, actor, cache, rng):
+    if cache.exists():
+        return json.loads(cache.read_text())
+    initial = model.reset(model.initial, int(rng.integers(2**32)))
+    state = PathState(model, initial, int(rng.integers(2**63)))
+    durations = defaultdict(float)
+    for step in range(args.stationary_length):
+        queues = state.queues()
+        actions, _ = actor.sample(queues, rng.random(len(model.mu)))
+        plan = state.plan(actions)
+        dt = plan[0][0]
+        if step >= args.transient:
+            durations[queues] += dt
+        state.advance(dt, plan)
+    data = list(durations.items())
+    save(cache, data)
+    return data
+
+
+def compare(model, actors, queues, rng, limit):
+    initial = model.reset(queues, int(rng.integers(2**32)))
+    seed = int(rng.integers(2**63))
+    paths = [PathState(model, initial, seed) for _ in range(2)]
+    trace = []
+    elapsed = 0.
+    difference = 0.
+    while True:
+        uniforms = rng.random(len(model.mu))
+        choices = [actors[1 if trace else k].sample(p.queues(), uniforms)
+                   for k, p in enumerate(paths)]
+        if not trace and choices[0][0] == choices[1][0]:
+            return 0., "same_action", [], elapsed
+        plans = [p.plan(choice[0]) for p, choice in zip(paths, choices)]
+        dt = min(plan[0][0] for plan in plans)
+        elapsed += dt
+        step = dict(dt=dt, time=elapsed, uniforms=uniforms.tolist())
+        rates = []
+        for name, p, (action, probs), plan in zip(
+                ("baseline", "comparison"), paths, choices, plans):
+            before = p.snapshot()
+            rates.append(p.advance(dt, plan))
+            step[name] = dict(before=before, actions=action, probabilities=probs.tolist(),
+                              candidate=plan[0], allocation=plan[1],
+                              fired=plan[0][0] == dt, after=p.snapshot())
+        trace.append(step)
+        # Subtract rates before integration to cancel common costs exactly.
+        difference += dt * (rates[1] - rates[0])
+        if paths[0].queues() == paths[1].queues():
+            return difference, "met", trace, elapsed
+        if limit and len(trace) >= limit:
+            return None, "truncated", trace, elapsed
+
+
+def init_worker(files):
+    global worker_model, worker_actors
+    torch.set_num_threads(1)
+    worker_actors = [Actor(path) for path in files]
+    worker_model = Model(worker_actors[0].config)
+
+
+@torch.inference_mode()
+def sample_pair(job, model=None, actors=None):
+    if model is None:
+        model, actors = worker_model, worker_actors
+    n, queues, seed, limit = job
+    rng = np.random.default_rng([seed, 2, n])
+    value, reason, trace, elapsed = compare(model, actors, queues, rng, limit)
+    record = dict(sample=n, queues=queues, difference=value, reason=reason,
+                  steps=len(trace), elapsed=elapsed)
+    return record, trace if value != 0 else None
+
+
+def write_results(samples, result, output, count):
+    for record, trace in samples:
+        n, value = record["sample"], record["difference"]
+        if trace is not None:
+            record["trace"] = f"sample_{n:06d}.json"
+            save(output.parent / record["trace"], trace)
+        result["records"].append(record)
+        if value is None:
+            result["winner"] = None
+            save(output, result)
+            raise SystemExit(f"Sample {n} reached --max_steps. Incomplete results in {output}")
+        result["sum"] += value
+        total = result["sum"]
+        result["winner"] = "baseline" if total > 0 else "comparison" if total < 0 else "undetermined"
+        result["complete"] = n == count
+        save(output, result)
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--policy_dir", required=True, type=Path)
+    parser.add_argument("--indices", required=True, type=int, nargs=2,
+                        metavar=("BASELINE", "COMPARISON"))
+    parser.add_argument("--stationary_length", type=int, default=100000)
+    parser.add_argument("--transient", type=int, default=10000)
+    parser.add_argument("--sample_number", type=int, default=1000)
+    parser.add_argument("--cpus", type=int, default=1,
+                        help="Maximum parallel sample workers (default: 1)")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--max_steps", type=int, help="Optional per-pair limit")
+    args = parser.parse_args()
+    if args.cpus < 1:
+        parser.error("--cpus must be positive")
+    if not 0 <= args.transient < args.stationary_length:
+        parser.error("Require 0 <= transient < stationary_length")
+    if args.sample_number < 1 or args.seed < 0 or min(args.indices) < 0 or (
+            args.max_steps is not None and args.max_steps < 1):
+        parser.error("Counts must be positive and seeds and indices nonnegative")
+    torch.set_num_threads(1)
+    files = [args.policy_dir / f"original_{i:06d}.pt" for i in args.indices]
+    actors = [Actor(path) for path in files]
+    if actors[0].config != actors[1].config:
+        parser.error("Checkpoint environments differ")
+    model = Model(actors[0].config)
+    if any(not torch.equal(a.mask, model.network > 0) for a in actors):
+        parser.error("Checkpoint and environment server masks differ")
+    base, other = args.indices
+    root = args.policy_dir / "pdl"
+    folder = root / f"{base:06d}_vs_{other:06d}"
+    folder.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(files[0].read_bytes()).hexdigest()[:16]
+    cache = root / (f"stationary_{base:06d}_{digest}_{args.stationary_length}_"
+                    f"{args.transient}_{args.seed}.json")
+    output = folder / "results.json"
+    print("Loading" if cache.exists() else "Generating", cache, flush=True)
+    data = stationary(args, model, actors[0], cache, np.random.default_rng([args.seed, 0]))
+    states, weights = zip(*data)
+    cdf = np.cumsum(weights)
+    rng = np.random.default_rng([args.seed, 1])
+    workers = min(args.cpus, os.cpu_count() or 1, args.sample_number)
+    result = dict(parameters=dict(vars(args), policy_dir=str(args.policy_dir)), workers=workers,
+                  cache=cache.name, records=[], sum=0., winner=None, complete=False)
+    save(output, result)
+    # Sample states centrally and use independent per-index trajectory seeds.
+    # Ordered delivery keeps floating-point sums and trace names reproducible.
+    indices = np.searchsorted(cdf, rng.random(args.sample_number) * cdf[-1], side="right")
+    jobs = ((n, states[i], args.seed, args.max_steps) for n, i in enumerate(indices, 1))
+    if workers == 1:
+        samples = (sample_pair(job, model, actors) for job in jobs)
+        write_results(samples, result, output, args.sample_number)
+    else:
+        with mp.get_context("spawn").Pool(workers, init_worker, (files,)) as pool:
+            write_results(pool.imap(sample_pair, jobs), result, output, args.sample_number)
+    print(output, result["sum"], result["winner"])
+
+
+if __name__ == "__main__":
     main()
