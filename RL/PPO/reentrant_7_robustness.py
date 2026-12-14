@@ -150,7 +150,7 @@ def main(argv=None):
         base = yaml.safe_load(source)
     original = np.load(ROOT / 'configs/env_data/reentrant_7/reentrant_7_lam.npy')
     indices, variants = arrival_variants(original)
-    seeds = list(range(142, 144 if args.smoke_test else 542))
+    seeds = list(range(942, 944 if args.smoke_test else 1342))
     if args.smoke_test:
         base['test_T'] = 20
     torch.set_num_threads(1)
