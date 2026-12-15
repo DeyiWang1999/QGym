@@ -8,6 +8,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import multiprocessing as mp
 import os
 import sys
@@ -132,6 +133,8 @@ def continue_pair(model, policy, env, states, seed, limit, record, trace, meetin
     arrivals = np.random.default_rng(arrival_seed)
     action_rng = np.random.default_rng(action_seed)
     paths = initial_paths(model, env, record, reset, work)
+    if trace is not None:
+        record["initial_paths"] = [p.snapshot() for p in paths]
     elapsed = difference = 0.
     steps = 1
     while limit is None or steps < limit:
@@ -182,6 +185,8 @@ def sample(job, model, actors, env, args, folder):
     rng = np.random.default_rng([args.seed, 2, n])
     uniforms = rng.random(env.s)
     actions = [actor.sample(queues, uniforms)[0] for actor in actors]
+    if n in args.trace_samples:
+        record.update(first_actions=actions, first_uniforms=uniforms.tolist())
     if actions[0] == actions[1]:
         return dict(record, reason="same_action")
     mark = rng.random()
@@ -213,6 +218,39 @@ def run_worker(job):
     return sample(job, *worker)
 
 
+def replay(report, policy_dir, index, folder):
+    """Recover a single attempt using the original cache, checkpoints and seed."""
+    if not 1 <= index <= report["attempted"]:
+        raise ValueError(f"Sample {index} has not been attempted")
+    params = argparse.Namespace(**report["parameters"])
+    params.trace_samples = [index]
+    files = [policy_dir / f"original_{i:06d}.pt" for i in params.indices]
+    cache = policy_dir / "pdl" / report["cache"]
+    if [hashlib.sha256(f.read_bytes()).hexdigest() for f in [*files, cache]] != report["sha256"]:
+        raise ValueError("Replay requires the original policy checkpoints and stationary cache")
+    states, weights = zip(*json.loads(cache.read_text()))
+    cdf = np.cumsum(weights)
+    rng = np.random.default_rng([params.seed, 1])
+    # Each float64 draw in the original vector uses one PCG64 output.
+    rng.bit_generator.advance((index - 1) // params.sample_action_number)
+    queues = states[np.searchsorted(cdf, rng.random() * cdf[-1], side="right")]
+    torch.set_num_threads(1)
+    actors = [pdl.Actor(f) for f in files]
+    env = UniformizedEnv(actors[0].config)
+    model = pdl.Model(actors[0].config)
+    folder.mkdir(parents=True, exist_ok=True)
+    row = sample((index, queues), model, actors, env, params, folder)
+    expected = next((r["difference"] for r in report["records"] if r["sample"] == index), 0.)
+    if index in report["discarded_ids"]:
+        valid = row["reason"] == "truncated"
+    else:
+        valid = row["difference"] is not None and math.isclose(
+            row["difference"], expected, rel_tol=1e-9, abs_tol=1e-10)
+    if not valid:
+        raise ValueError(f"Replay of sample {index} disagrees with the saved result")
+    return row
+
+
 def collect(samples, report, output, count):
     last = time.monotonic()
     for row in samples:
@@ -221,9 +259,11 @@ def collect(samples, report, output, count):
         reason = row["reason"]
         if reason == "truncated":
             report["discarded"] += 1
+            report["discarded_ids"].append(n)
         else:
             report[reason] += 1
-            report["records"].append(row)
+            if row["difference"] != 0:
+                report["records"].append(dict(sample=n, difference=row["difference"]))
             report["sum"] += row["difference"]
         if n == count or n % max(1, count // 20) == 0 or time.monotonic() - last >= 30:
             total = report["sum"]
@@ -250,7 +290,23 @@ def main():
     parser.add_argument("--max_steps", type=int, help="Discard unmatched pairs after N steps including the first tick")
     parser.add_argument("--trace_samples", type=int, nargs="+", default=[],
                         help="Save detailed QGym steps for these 1-based sample IDs")
+    parser.add_argument("--replay", type=int, help="Reconstruct a saved sample ID without rerunning the experiment")
     args = parser.parse_args()
+    a, b = args.indices
+    folder = args.policy_dir / "pdl_hybrid" / f"{a:06d}_vs_{b:06d}"
+    output = folder / "results.json"
+    if args.replay is not None:
+        report = json.loads(output.read_text())
+        if report.get("format") != "hybrid-sparse-v1" or report["parameters"]["indices"] != args.indices:
+            parser.error("Expected matching compact hybrid results")
+        target = folder / "replay"
+        row = replay(report, args.policy_dir, args.replay, target)
+        summary = target / f"sample_{args.replay:06d}.json"
+        pdl.save(summary, row)
+        print(summary)
+        if "trace" in row:
+            print(target / row["trace"])
+        return
     count = args.sample_number * args.sample_action_number
     if not 0 <= args.transient < args.stationary_length or min(args.seed, *args.indices) < 0:
         parser.error("Require nonnegative seed and indices and 0 <= transient < stationary_length")
@@ -268,8 +324,8 @@ def main():
             not np.array_equal(a.mask.numpy(), env.network) for a in actors):
         parser.error("Checkpoint environments or network masks differ")
     model = pdl.Model(actors[0].config)
-    a, b = args.indices
-    digest = hashlib.sha256(files[0].read_bytes()).hexdigest()[:16]
+    hashes = [hashlib.sha256(f.read_bytes()).hexdigest() for f in files]
+    digest = hashes[0][:16]
     cache = args.policy_dir / "pdl" / (
         f"stationary_{a:06d}_{digest}_{args.stationary_length}_{args.transient}_{args.seed}.json")
     cache.parent.mkdir(exist_ok=True)
@@ -281,10 +337,12 @@ def main():
     indices = np.searchsorted(cdf, rng.random(args.sample_number) * cdf[-1], side="right")
     jobs = ((n + 1, states[indices[n // args.sample_action_number]]) for n in range(count))
     workers = min(args.cpus, os.cpu_count() or 1, count)
-    folder = args.policy_dir / "pdl_hybrid" / f"{a:06d}_vs_{b:06d}"
     folder.mkdir(parents=True, exist_ok=True)
-    output = folder / "results.json"
-    report = dict(parameters=dict(vars(args), policy_dir=str(args.policy_dir)),
+    parameters = {k: vars(args)[k] for k in ("indices", "stationary_length", "transient",
+                  "seed", "sample_number", "sample_action_number", "meeting", "max_steps")}
+    report = dict(format="hybrid-sparse-v1", parameters=parameters,
+                  sha256=hashes + [hashlib.sha256(cache.read_bytes()).hexdigest()],
+                  discarded_ids=[],
                   coupling="customer_identity",
                   cache=cache.name, workers=workers, B=env.B, attempted=0, same_action=0,
                   same_next_state=0, met=0, discarded=0, records=[], sum=0., winner=None,

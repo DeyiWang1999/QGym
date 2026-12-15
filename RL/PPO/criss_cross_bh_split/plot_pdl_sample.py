@@ -4,14 +4,24 @@ import json
 import math
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parent
 PATHS = ("baseline", "comparison")
 
 
-def read_record(folder, index):
+def read_record(folder, index, replay_dir=None):
     with (folder / "results.json").open() as stream:
         results = json.load(stream)
+    if results.get("format") == "hybrid-sparse-v1":
+        sys.path.insert(0, str(ROOT.parents[2]))
+        from RL.PPO import pdl_hybrid
+        if index in results["discarded_ids"]:
+            raise ValueError(f"Hybrid sample {index} was discarded at the step limit")
+        row = pdl_hybrid.replay(results, ROOT, index, replay_dir)
+        if "trace" in row:
+            row["trace"] = str((replay_dir / row["trace"]).resolve())
+        return results["parameters"], row
     # QGym omits identical actions and discarded pairs, so IDs can have gaps.
     row = next((r for r in results["records"] if r["sample"] == index), None)
     if row is None:
@@ -60,7 +70,6 @@ def hybrid_points(folder, params, row):
 
     print(f"Replaying hybrid sample {row['sample']}")
     sys.path.insert(0, str(ROOT.parents[2]))
-    from tempfile import TemporaryDirectory
     import torch
     from RL.PPO import pdl, pdl_hybrid
 
@@ -156,13 +165,14 @@ def main():
                                   ("pdl_uniformized", "Uniformization", "Step"),
                                   ("pdl_hybrid", "Hybrid", "Physical time since the first uniformized transition")]:
         folder = ROOT / method / pair
-        params, row = read_record(folder, args.sample_index)
-        if params["indices"] != args.indices:
-            raise ValueError(f"Unexpected policy indices in {folder}")
-        if initial is not None and row["queues"] != initial:
-            print("Warning: the methods have different initial queue states for this ID.")
-        initial = row["queues"]
-        x, totals = series(method, folder, params, row)
+        with TemporaryDirectory() as temp:
+            params, row = read_record(folder, args.sample_index, Path(temp))
+            if params["indices"] != args.indices:
+                raise ValueError(f"Unexpected policy indices in {folder}")
+            if initial is not None and row["queues"] != initial:
+                print("Warning: the methods have different initial queue states for this ID.")
+            initial = row["queues"]
+            x, totals = series(method, folder, params, row)
         fig, ax = plt.subplots(figsize=(12, 5), constrained_layout=True)
         for side, policy, color, style in zip(PATHS, (a, b), ("#17569b", "#cb4918"), ("-", "--")):
             ax.step(x, totals[side], where="post", color=color, linestyle=style,
