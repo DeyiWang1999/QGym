@@ -7,7 +7,9 @@ import math
 import multiprocessing as mp
 import os
 import sys
+import time
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -35,7 +37,8 @@ class Actor:
                        if key.startswith("policy_net.") and key.endswith(".weight")]
         self.layers.sort(key=lambda name: int(name.split(".")[-1]))
 
-    def sample(self, queues, uniforms):
+    @lru_cache(maxsize=4096)
+    def distribution(self, queues):
         w = self.weights
         q = torch.tensor(queues, dtype=torch.float32)
         x = (q - w["mean_queue_length"]) / (w["std_queue_length"] + 1e-8)
@@ -51,6 +54,10 @@ class Actor:
         cdf = probs.cumsum(1)
         if not np.isfinite(cdf).all():
             raise ValueError("Invalid action probabilities")
+        return probs, cdf
+
+    def sample(self, queues, uniforms):
+        probs, cdf = self.distribution(tuple(queues))
         actions = (cdf <= (uniforms * cdf[:, -1])[:, None]).sum(1)
         return actions.tolist(), probs
 
@@ -159,18 +166,22 @@ def stationary(args, model, actor, cache, rng):
 
 
 def compare(model, actors, queues, rng, limit):
-    initial = model.reset(queues, int(rng.integers(2**32)))
+    # Preserve the original seed order for pdl_after_meeting replay.
+    reset_seed = int(rng.integers(2**32))
     seed = int(rng.integers(2**63))
+    uniforms = rng.random(len(model.mu))
+    choices = [actor.sample(queues, uniforms) for actor in actors]
+    if choices[0][0] == choices[1][0]:
+        return 0., "same_action", [], 0.
+    initial = model.reset(queues, reset_seed)
     paths = [PathState(model, initial, seed) for _ in range(2)]
     trace = []
     elapsed = 0.
     difference = 0.
     while True:
-        uniforms = rng.random(len(model.mu))
-        choices = [actors[1 if trace else k].sample(p.queues(), uniforms)
-                   for k, p in enumerate(paths)]
-        if not trace and choices[0][0] == choices[1][0]:
-            return 0., "same_action", [], elapsed
+        if trace:
+            uniforms = rng.random(len(model.mu))
+            choices = [actors[1].sample(p.queues(), uniforms) for p in paths]
         plans = [p.plan(choice[0]) for p, choice in zip(paths, choices)]
         dt = min(plan[0][0] for plan in plans)
         elapsed += dt
@@ -203,18 +214,23 @@ def init_worker(files):
 def sample_pair(job, model=None, actors=None):
     if model is None:
         model, actors = worker_model, worker_actors
-    n, queues, seed, limit = job
+    n, state_sample, action_sample, queues, seed, limit = job
     rng = np.random.default_rng([seed, 2, n])
     value, reason, trace, elapsed = compare(model, actors, queues, rng, limit)
-    record = dict(sample=n, queues=queues, difference=value, reason=reason,
+    record = dict(sample=n, state_sample=state_sample, action_sample=action_sample,
+                  queues=queues, difference=value, reason=reason,
                   steps=len(trace), elapsed=elapsed)
     return record, trace if value else None
 
 
 def write_results(samples, result, output, count):
+    last_save = time.monotonic()
     for record, trace in samples:
         n = record["sample"]
-        if record["reason"] == "truncated":
+        result["attempted"] = n
+        if record["reason"] == "same_action":
+            result["same_action"] += 1
+        elif record["reason"] == "truncated":
             result["discarded"] += 1
         else:
             if trace is not None:
@@ -225,7 +241,9 @@ def write_results(samples, result, output, count):
         total = result["sum"]
         result["winner"] = "baseline" if total > 0 else "comparison" if total < 0 else "undetermined"
         result["complete"] = n == count
-        save(output, result)
+        if n == count or n % max(1, count // 100) == 0 or time.monotonic() - last_save >= 1:
+            save(output, result)
+            last_save = time.monotonic()
 
 
 @torch.inference_mode()
@@ -237,13 +255,15 @@ def main():
     parser.add_argument("--stationary_length", type=int, default=100000)
     parser.add_argument("--transient", type=int, default=10000)
     parser.add_argument("--sample_number", type=int, default=1000)
+    parser.add_argument("--sample_action_number", type=int, default=1,
+                        help="Independent coupled first-action draws per sampled state")
     parser.add_argument("--cpus", type=int, default=1,
                         help="Maximum parallel sample workers (default: 1)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max_steps", type=int, help="Discard pairs still unmatched after this many joint steps")
     args = parser.parse_args()
-    if args.cpus < 1:
-        parser.error("--cpus must be positive")
+    if args.cpus < 1 or args.sample_action_number < 1:
+        parser.error("--cpus and --sample_action_number must be positive")
     if not 0 <= args.transient < args.stationary_length:
         parser.error("Require 0 <= transient < stationary_length")
     if args.sample_number < 1 or args.seed < 0 or min(args.indices) < 0 or (
@@ -270,21 +290,26 @@ def main():
     states, weights = zip(*data)
     cdf = np.cumsum(weights)
     rng = np.random.default_rng([args.seed, 1])
-    workers = min(args.cpus, os.cpu_count() or 1, args.sample_number)
+    count = args.sample_number * args.sample_action_number
+    workers = min(args.cpus, os.cpu_count() or 1, count)
     result = dict(parameters=dict(vars(args), policy_dir=str(args.policy_dir)), workers=workers,
-                  cache=cache.name, records=[], discarded=0, sum=0., winner=None, complete=False)
+                  cache=cache.name, records=[], attempted=0, same_action=0,
+                  discarded=0, sum=0., winner=None, complete=False)
     save(output, result)
     # Sample states centrally and use independent per-index trajectory seeds.
     # Ordered delivery keeps floating-point sums and trace names reproducible.
     indices = np.searchsorted(cdf, rng.random(args.sample_number) * cdf[-1], side="right")
-    jobs = ((n, states[i], args.seed, args.max_steps) for n, i in enumerate(indices, 1))
+    jobs = (((s - 1) * args.sample_action_number + a, s, a, states[i], args.seed, args.max_steps)
+            for s, i in enumerate(indices, 1) for a in range(1, args.sample_action_number + 1))
     if workers == 1:
         samples = (sample_pair(job, model, actors) for job in jobs)
-        write_results(samples, result, output, args.sample_number)
+        write_results(samples, result, output, count)
     else:
         with mp.get_context("spawn").Pool(workers, init_worker, (files,)) as pool:
-            write_results(pool.imap(sample_pair, jobs), result, output, args.sample_number)
-    print(output, result["sum"], result["winner"], "discarded", result["discarded"])
+            write_results(pool.imap(sample_pair, jobs, chunksize=min(32, max(1, count // (workers * 8)))),
+                          result, output, count)
+    print(output, result["sum"], result["winner"], "retained", len(result["records"]),
+          "same action", result["same_action"], "discarded", result["discarded"])
 
 
 if __name__ == "__main__":
