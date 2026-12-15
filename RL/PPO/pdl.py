@@ -208,21 +208,20 @@ def sample_pair(job, model=None, actors=None):
     value, reason, trace, elapsed = compare(model, actors, queues, rng, limit)
     record = dict(sample=n, queues=queues, difference=value, reason=reason,
                   steps=len(trace), elapsed=elapsed)
-    return record, trace if value != 0 else None
+    return record, trace if value else None
 
 
 def write_results(samples, result, output, count):
     for record, trace in samples:
-        n, value = record["sample"], record["difference"]
-        if trace is not None:
-            record["trace"] = f"sample_{n:06d}.json"
-            save(output.parent / record["trace"], trace)
-        result["records"].append(record)
-        if value is None:
-            result["winner"] = None
-            save(output, result)
-            raise SystemExit(f"Sample {n} reached --max_steps. Incomplete results in {output}")
-        result["sum"] += value
+        n = record["sample"]
+        if record["reason"] == "truncated":
+            result["discarded"] += 1
+        else:
+            if trace is not None:
+                record["trace"] = f"sample_{n:06d}.json"
+                save(output.parent / record["trace"], trace)
+            result["records"].append(record)
+            result["sum"] += record["difference"]
         total = result["sum"]
         result["winner"] = "baseline" if total > 0 else "comparison" if total < 0 else "undetermined"
         result["complete"] = n == count
@@ -241,7 +240,7 @@ def main():
     parser.add_argument("--cpus", type=int, default=1,
                         help="Maximum parallel sample workers (default: 1)")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--max_steps", type=int, help="Optional per-pair limit")
+    parser.add_argument("--max_steps", type=int, help="Discard pairs still unmatched after this many joint steps")
     args = parser.parse_args()
     if args.cpus < 1:
         parser.error("--cpus must be positive")
@@ -273,7 +272,7 @@ def main():
     rng = np.random.default_rng([args.seed, 1])
     workers = min(args.cpus, os.cpu_count() or 1, args.sample_number)
     result = dict(parameters=dict(vars(args), policy_dir=str(args.policy_dir)), workers=workers,
-                  cache=cache.name, records=[], sum=0., winner=None, complete=False)
+                  cache=cache.name, records=[], discarded=0, sum=0., winner=None, complete=False)
     save(output, result)
     # Sample states centrally and use independent per-index trajectory seeds.
     # Ordered delivery keeps floating-point sums and trace names reproducible.
@@ -285,7 +284,7 @@ def main():
     else:
         with mp.get_context("spawn").Pool(workers, init_worker, (files,)) as pool:
             write_results(pool.imap(sample_pair, jobs), result, output, args.sample_number)
-    print(output, result["sum"], result["winner"])
+    print(output, result["sum"], result["winner"], "discarded", result["discarded"])
 
 
 if __name__ == "__main__":

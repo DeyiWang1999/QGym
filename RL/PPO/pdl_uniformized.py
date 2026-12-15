@@ -199,7 +199,7 @@ def pair(env, policies, job):
             break
     diff = None if reason == "truncated" else costs[1] - costs[0]
     record = dict(sample=number, queues=initial, steps=len(trace), reason=reason, difference=diff)
-    return record, trace if diff != 0 else None
+    return record, trace if diff else None
 
 
 def setup(env, policies):
@@ -218,16 +218,14 @@ def collect(samples, folder, result):
     last_save = time.monotonic()
     for record, trace in samples:
         n = record["sample"]
-        if trace:
-            record["trace"] = f"sample_{n:06d}.json"
-            write_json(folder / record["trace"], trace)
-        result["records"].append(record)
-        value = record["difference"]
-        if value is None:
-            result["winner"] = None
-            write_json(output, result)
-            raise SystemExit(f"Pair {n} reached --max_steps. Incomplete run saved in {output}")
-        result["sum"] += value
+        if record["reason"] == "truncated":
+            result["discarded"] += 1
+        else:
+            if trace:
+                record["trace"] = f"sample_{n:06d}.json"
+                write_json(folder / record["trace"], trace)
+            result["records"].append(record)
+            result["sum"] += record["difference"]
         total = result["sum"]
         result["winner"] = "baseline" if total > 0 else "comparison" if total < 0 else "undetermined"
         result["complete"] = n == count
@@ -237,7 +235,7 @@ def collect(samples, folder, result):
             last_save = time.monotonic()
         if n % max(1, count // 10) == 0:
             print(f"{n}/{count} pairs, sum {total:g}", flush=True)
-    print(output, total, result["winner"])
+    print(output, total, result["winner"], "discarded", result["discarded"])
 
 
 def main():
@@ -249,7 +247,7 @@ def main():
     parser.add_argument("--sample_number", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--cpus", type=int, default=1)
-    parser.add_argument("--max_steps", type=int, help="Optional limit in uniformized ticks")
+    parser.add_argument("--max_steps", type=int, help="Discard pairs still unmatched after this many uniformized ticks")
     args = parser.parse_args()
     if not 0 <= args.transient < args.stationary_length:
         parser.error("Require 0 <= transient < stationary_length")
@@ -283,7 +281,7 @@ def main():
     result = dict(parameters=dict(vars(args), policy_dir=str(args.policy_dir)),
                   cache=str(cache), workers=workers, B=env.B, cost_units="holding cost per tick",
                   events=[dict(e._asdict(), upper=u) for e, u in zip(env.events, env.bounds)],
-                  records=[], sum=0., winner=None, complete=False)
+                  records=[], discarded=0, sum=0., winner=None, complete=False)
     write_json(folder / "results.json", result)
     if workers == 1:
         collect((pair(env, policies, job) for job in jobs), folder, result)
